@@ -27,6 +27,7 @@ M2_TO_FT2 = 10.7639
 HORIZONTAL = "Horizontal (east-west)"
 VERTICAL = "Vertical (north-south)"
 MIN_POINTS_BETWEEN = 10
+DEFAULT_GAUSSIAN_SIGMA = 5.0
 SEVERITY_COLORS = {"LOW": (46, 125, 50), "MEDIUM": (246, 139, 31), "HIGH": (198, 40, 40)}
 
 
@@ -71,13 +72,14 @@ def detect_ruts_along_line(depths, min_points_between=MIN_POINTS_BETWEEN):
                 continue
             rising = depths[index] > depths[index - 1]
             if rising:
+                if not was_rising:
+                    valley = index - 1
+                    # Capture the left shoulder before a higher right shoulder can replace it.
+                    left = max((p for p in peaks if p < valley), key=depths.__getitem__, default=None)
                 if depths[index] > depths[peaks[-1]]:
                     peaks[-1] = index
                 else:
                     peaks.append(index)
-                if not was_rising:
-                    valley = index - 1
-                    left = max((p for p in peaks if p < valley), key=depths.__getitem__, default=None)
             elif was_rising and left is not None:
                 right = max((p for p in peaks if p > valley), key=depths.__getitem__, default=None)
                 if right is not None and record(left, valley, right):
@@ -164,8 +166,13 @@ def html_escape(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 def render_rut_profile(distances, elevations, ruts, title):
+    baseline = np.where(np.isfinite(elevations), np.nanmin(elevations), np.nan)
     fig = go.Figure(go.Scatter(
+        x=distances, y=baseline, mode="lines", line_width=0, hoverinfo="skip",
+    ))
+    fig.add_trace(go.Scatter(
         x=distances, y=elevations, mode="lines", name="Elevation", line_color="#1976d2",
+        fill="tonexty", fillcolor="rgba(25,118,210,0.15)",
     ))
     for left, valley, right, inches, severity in ruts:
         color = "#%02x%02x%02x" % SEVERITY_COLORS[severity]
@@ -185,9 +192,13 @@ def render_rut_profile(distances, elevations, ruts, title):
         ))
         fig.add_annotation(x=distances[valley], y=elevations[valley],
                            text=f"{inches:.2f} in", showarrow=True, ay=24, font_color=color)
-    fig.update_layout(title=title, template="plotly_white", xaxis_title="Distance along transect (m)",
-                      yaxis_title="Elevation (m)", showlegend=False)
-    return pio.to_html(fig, include_plotlyjs=False, full_html=False)
+    fig.update_layout(template="simple_white", xaxis_title="Distance across road (m)",
+                      yaxis_title="Elevation (m)", showlegend=False, height=330,
+                      margin=dict(l=60, r=20, t=20, b=55))
+    plot = pio.to_html(fig, include_plotlyjs=False, full_html=False, config={"responsive": True})
+    count = len(ruts)
+    return (f'<article class="profile-card"><h3>{html_escape(title)} · '
+            f'{count} {"rut" if count == 1 else "ruts"}</h3>{plot}</article>')
 
 
 def render_summary_chart(rows, pooled_depths=None):
@@ -215,9 +226,12 @@ def render_summary_chart(rows, pooled_depths=None):
         fig.add_trace(go.Bar(
             x=labels, y=means, marker_color=colors,
             error_y=dict(array=deviations, visible=pooled_depths is not None),
+            texttemplate=("%{y:.0f}", "%{y:.1f}")[column - 1] if pooled_depths is None else None,
+            textposition="auto",
         ), row=1, col=column)
-    fig.update_layout(template="plotly_white", showlegend=False, height=320)
-    return pio.to_html(fig, include_plotlyjs=False, full_html=False)
+    fig.update_layout(template="simple_white", showlegend=False, height=320,
+                      margin=dict(l=50, r=30, t=50, b=45))
+    return pio.to_html(fig, include_plotlyjs=False, full_html=False, config={"responsive": True})
 
 
 # --- Rutting Tool ---
@@ -294,9 +308,9 @@ class RuttingPolygonTool(object):
             parameterType="Optional",
             direction="Input"
         )
-        p7.value = 0.0
+        p7.value = DEFAULT_GAUSSIAN_SIGMA
         direction = arcpy.Parameter(
-            displayName="Transect Direction (choose the across-road axis)",
+            displayName="Road Direction of Travel",
             name="transect_direction", datatype="GPString",
             parameterType="Required", direction="Input",
         )
@@ -355,12 +369,15 @@ class RuttingPolygonTool(object):
             neighbor_range = int(parameters[5].value) if parameters[5].value is not None else 2
             neighbor_range = max(1, neighbor_range)
             output_html = parameters[6].valueAsText
-            sigma_samples = float(parameters[7].valueAsText or 0.0)
-            direction = parameters[8].valueAsText
-            horizontal = direction == HORIZONTAL
+            sigma_samples = float(parameters[7].valueAsText or DEFAULT_GAUSSIAN_SIGMA)
+            road_direction = parameters[8].valueAsText
+            if road_direction not in (HORIZONTAL, VERTICAL):
+                raise ValueError("Choose a horizontal or vertical road direction.")
+            # The selected axis follows travel. Rut profiles cross that axis.
+            horizontal = road_direction == VERTICAL
+            direction = HORIZONTAL if horizontal else VERTICAL
             fixed_axis = "Y" if horizontal else "X"
-            if direction not in (HORIZONTAL, VERTICAL):
-                raise ValueError("Choose a horizontal or vertical transect direction.")
+            arcpy.AddMessage(f"Road direction: {road_direction}. Cross-road transects: {direction}.")
             if (not np.isfinite([line_interval, sigma_samples]).all()
                     or sampling_frequency <= 0 or line_interval <= 0 or sigma_samples < 0):
                 raise ValueError("Check the sampling interval, frequency, and Gaussian sigma.")
@@ -506,58 +523,90 @@ class RuttingPolygonTool(object):
             html_parts = []
             html_parts.append("<!DOCTYPE html>")
             html_parts.append("<html><head><meta charset='utf-8'><title>Rutting Severity Report</title>")
-            html_parts.append("<style>body{font-family:Arial, sans-serif; margin:24px;} h1,h2,h3{color:#333} table{border-collapse:collapse; width:100%; margin-top:12px} th,td{border:1px solid #ccc; padding:6px 8px; text-align:left} th{background:#f0f8ff} .box{padding:12px; border:1px solid #ddd; border-radius:6px; background:#fcfcff; margin:12px 0;} .pill{display:inline-block; margin-right:10px; padding:6px 10px; border-radius:999px; background:#eef2ff; border:1px solid #d0d7ff}</style>")
+            html_parts.append("""
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <style>
+                    body {font: 15px Arial,sans-serif; margin: 24px; background: #fafafa; color: #222}
+                    h1 {margin-bottom: 6px}
+                    h2 {margin-top: 28px}
+                    .meta {color: #555; font-size: 13px}
+                    table {border-collapse: collapse; width: 100%; background: white}
+                    th, td {border: 1px solid #ddd; padding: 8px 12px; text-align: left}
+                    th, .totals-row {background: #f0f2f4; font-weight: bold}
+                    .summary-band {display: grid; grid-template-columns: 2fr 1fr; gap: 16px}
+                    .profiles-grid {display: grid; grid-template-columns: repeat(
+                        auto-fit, minmax(min(100%, 460px), 1fr)); gap: 16px}
+                    .profile-card, .reference {min-width: 0; padding: 12px; background: white;
+                        border: 1px solid #ddd; border-radius: 8px}
+                    .profile-card h3, .reference h3 {margin: 0 0 8px; font-size: 15px}
+                    .table-wrap {overflow-x: auto}
+                    @media (max-width: 720px) {.summary-band {grid-template-columns: 1fr}}
+                </style>
+            """)
             html_parts.append(f"<script>{get_plotlyjs()}</script></head><body>")
             html_parts.append("<h1>Rutting Severity Report</h1>")
 
             html_parts.append(
-                f"<p>{direction} transects at {sampling_frequency} samples per 100 pixels. "
+                f'<p class="meta">Road direction {road_direction}. Cross-road transects {direction} '
+                f"at {sampling_frequency} samples per 100 pixels. "
                 f"Study area {polygon_area_ft2:.2f} ft². DEM elevations are assumed to be in meters.</p>"
-                "<p>Low &gt; 0.5 and &lt; 1 in, Medium 1–3 in, High &gt; 3 in. "
-                f"DEM Gaussian sigma {sigma_samples:g} pixels (0 disables smoothing).</p>"
+                f'<p class="meta">DEM Gaussian sigma {sigma_samples:g} pixels (0 disables smoothing).</p>'
             )
             html_parts.append(
                 "<h2>Severity at the selected frequency</h2>"
-                "<table><tr><th>Severity</th><th>Segments</th><th>Estimated Area (ft²)</th>"
+                '<div class="summary-band"><div class="table-wrap">'
+                "<table><tr><th>Severity</th><th>Count</th><th>Area (ft²)</th>"
                 "<th>Density (% of study area)</th></tr>"
             )
             primary_rows = [row for row in neighbor_summary_rows if row["Frequency"] == sampling_frequency]
             for row in primary_rows:
                 area = row["Total Area, ft²"]
                 density = 100 * area / polygon_area_ft2
+                severity = row["Severity"]
+                color = "#%02x%02x%02x" % SEVERITY_COLORS[severity]
                 html_parts.append(
-                    f"<tr><td>{row['Severity']}</td><td>{row['Count']}</td>"
+                    f'<tr><th scope="row" style="color:{color}">{severity.title()}</th>'
+                    f"<td>{row['Count']}</td>"
                     f"<td>{area:.2f}</td><td>{density:.2f}%</td></tr>"
                 )
-            html_parts.append("</table>")
-
+            total_area = sum(row["Total Area, ft²"] for row in primary_rows)
+            html_parts.append(
+                f'<tr class="totals-row"><td>Total</td><td>{len(primary_segments)}</td>'
+                f"<td>{total_area:.2f}</td><td>{100 * total_area / polygon_area_ft2:.2f}%</td>"
+                '</tr></table></div><aside class="reference"><h3>Rut severity by depth</h3>'
+                "<ul><li>Low: over 0.5 in and under 1 in</li><li>Medium: 1–3 in</li>"
+                "<li>High: over 3 in</li></ul></aside></div>"
+            )
+            html_parts.append("<h2>Count and Area by Severity</h2>")
             html_parts.append(render_summary_chart(primary_rows))
             if neighbor_eval:
                 html_parts.append("<h2>Neighbor Frequency Summary</h2>")
                 html_parts.append(render_summary_chart(neighbor_summary_rows, pooled_depths))
                 cols = ["Frequency", "Severity", "Count", "Mean Depth, in", "Std Depth, in",
                         "Mean Area, ft²", "Std Area, ft²", "Total Area, ft²"]
-                html_parts.append("<table><tr>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>")
+                html_parts.append('<div class="table-wrap"><table><tr>' + "".join(f"<th>{c}</th>" for c in cols) + "</tr>")
                 for row in neighbor_summary_rows:
                     cells = [("—" if np.isnan(value) else f"{value:.3f}")
                              if isinstance(value, float) else html_escape(value)
                              for value in (row[col] for col in cols)]
                     html_parts.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
-                html_parts.append("</table>")
+                html_parts.append("</table></div>")
 
             if elevation_plots:
                 html_parts.append(f"<h2>Cross-road profiles with ruts ({len(elevation_plots)} shown)</h2>")
+                html_parts.append('<div class="profiles-grid">')
                 for distances, elevations, ruts, offset in elevation_plots:
                     html_parts.append(render_rut_profile(
                         distances, elevations, ruts, title=f"Transect {fixed_axis} = {offset:.2f} m",
                     ))
+                html_parts.append("</div>")
             else:
-                html_parts.append("<p>No rut profiles to display at the selected frequency.</p>")
+                html_parts.append("<h2>Cross-road Profiles</h2><p>No rut profiles to display at the selected frequency.</p>")
 
             html_parts.append("<h2>Detected Ruts</h2>")
             if primary_segments:
                 html_parts.append(
-                    f"<table><tr><th>Transect {fixed_axis} (m)</th><th>Depth (in)</th>"
+                    f'<div class="table-wrap"><table><tr><th>Transect {fixed_axis} (m)</th><th>Depth (in)</th>'
                     "<th>Estimated Area (ft²)</th><th>Severity</th><th>Frequency</th></tr>"
                 )
                 for segment in primary_segments:
@@ -566,7 +615,7 @@ class RuttingPolygonTool(object):
                         f"<td>{segment['Area, ft²']:.4f}</td><td>{segment['Severity']}</td>"
                         f"<td>{segment['Frequency']}</td></tr>"
                     )
-                html_parts.append("</table>")
+                html_parts.append("</table></div>")
             else:
                 html_parts.append("<p>No ruts detected at the selected frequency.</p>")
 
