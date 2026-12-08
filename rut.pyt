@@ -302,7 +302,7 @@ class RuttingPolygonTool(object):
         )
         direction.filter.type = "ValueList"
         direction.filter.list = [HORIZONTAL, VERTICAL]
-        direction.value = VERTICAL
+        direction.value = HORIZONTAL
         params.extend([p0, p1, p2, p3, p4, p5, p6, p7, direction])
         params.append(arcpy.Parameter(
             displayName="Output Rutting Severity Polygons",
